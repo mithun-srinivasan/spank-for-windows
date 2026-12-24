@@ -1,73 +1,63 @@
-# Command Lines
-
-This project now supports practical command-line workflows for both app runtime and builds.
-
-## Build and run from source
-
-```powershell
-go mod tidy
-go build -ldflags="-s -w -H windowsgui" -o spank.exe .
-.\spank.exe
-```
+# Command line
 
 ## App flags
 
-Show help:
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `-mode` | `pain` | Clips to play: `pain`, `sexy` or `halo` |
+| `-sensitivity` | `5` | How light a slap counts, 1 to 10 |
+| `-min-amp` | | Exact loudness threshold, above 0 and up to 1; overrides `-sensitivity` |
+| `-cooldown-ms` | `750` | Minimum gap between slaps |
+| `-ignore-own-sound` | `true` | Ignore slaps while a clip is playing |
+| `-autostart` | `false` | Start listening as soon as the window opens |
+| `-headless` | `false` | Run without a window and print slaps |
+| `-run-for` | | Stop after this long in headless mode, such as `30s` or `2m` |
+| `-list-modes` | | Print the modes and exit |
+| `-version` | | Print the version and exit |
+| `-h` | | Show help |
+
+In the window, flags take priority over the settings saved from last time.
 
 ```powershell
-.\spank.exe -h
+.\spank.exe -mode halo -autostart -sensitivity 6
 ```
 
-Start GUI and auto-start listening:
+spank.exe is a windowed app, so a terminal doesn't wait for it to finish. For
+headless mode, use `Start-Process -Wait` to keep the terminal attached:
 
 ```powershell
-.\spank.exe -mode halo -autostart -sensitivity 6 -cooldown-ms 650
+Start-Process -Wait -NoNewWindow .\spank.exe '-headless -mode sexy -run-for 1m'
 ```
 
-Headless detection (no GUI):
+Headless mode exits with code 1 if the microphone fails, and 2 for a bad flag.
+
+## Development
 
 ```powershell
-.\spank.exe -headless -mode sexy -sensitivity 7 -run-for 1m
+go run . -headless -run-for 30s
+go vet ./...
+go test ./...
 ```
 
-Use explicit threshold:
+If the build runs out of memory, add `-p 1` to build one package at a time.
+
+Manual release build:
 
 ```powershell
-.\spank.exe -mode pain -min-amp 0.08 -cooldown-ms 900
+go build -ldflags="-s -w -H windowsgui -X main.version=1.1.0" -o spank.exe .
 ```
 
-List modes:
+After changing `icon.ico` or `resource.rc`, regenerate the embedded resources:
 
 ```powershell
-.\spank.exe -list-modes
+windres -i resource.rc -o resource_windows_amd64.syso
 ```
 
-## go run examples
+To save a picture of the window without opening it:
 
 ```powershell
-go run . -mode halo -autostart
+$env:SPANK_SCREENSHOT = "ui.png"; go test -run TestRender .
 ```
 
-```powershell
-go run . -headless -mode pain -sensitivity 5 -run-for 30s
-```
-
-## build.bat options
-
-Installer flow (existing behavior):
-
-```bat
-build.bat
-```
-
-Build-only flow:
-
-```bat
-build.bat --build-only
-```
-
-Help:
-
-```bat
-build.bat --help
-```
+When releasing, update the version in `build.bat`, `FyneApp.toml` and
+`resource.rc`.

@@ -1,53 +1,63 @@
+// Package detector decides whether a peak in a stream of audio levels is an
+// impact, as opposed to steady background noise.
 package detector
 
-import "time"
-
-type Sample struct {
-	Amplitude float64
-	T         time.Time
-}
-
+// Config tunes the detector.
 type Config struct {
+	// MinAmplitude is the quietest peak (0..1) that can count as a slap.
 	MinAmplitude float64
-	SpikeRatio   float64
-	AvgWindow    int
+	// SpikeRatio is how many times louder than the recent average a peak
+	// must be.
+	SpikeRatio float64
+	// AvgWindow is how many preceding samples form that average.
+	AvgWindow int
 }
 
+// DefaultConfig suits one sample per WASAPI packet, typically 10 ms of audio,
+// which makes the averaging window about 100 ms.
 func DefaultConfig() Config {
-	return Config{MinAmplitude: 0.05, SpikeRatio: 4.0, AvgWindow: 20}
+	return Config{MinAmplitude: 0.104, SpikeRatio: 2, AvgWindow: 10}
 }
 
+// minBackground keeps digital silence from turning tiny noises into spikes.
+const minBackground = 0.001
+
+// Detector is not safe for concurrent use.
 type Detector struct {
-	cfg    Config
-	buf    []float64
-	maxBuf int
+	cfg  Config
+	ring []float64
+	next int
+	full bool
 }
 
-func NewDetector(cfg Config) *Detector {
-	mb := cfg.AvgWindow * 4
-	if mb < 100 {
-		mb = 100
+// New returns a detector. It reports nothing until its window has filled.
+func New(cfg Config) *Detector {
+	if cfg.AvgWindow < 1 {
+		cfg.AvgWindow = 1
 	}
-	return &Detector{cfg: cfg, buf: make([]float64, 0, mb), maxBuf: mb}
+	return &Detector{cfg: cfg, ring: make([]float64, cfg.AvgWindow)}
 }
 
-func (d *Detector) AddSample(s Sample) bool {
-	amp := s.Amplitude
-	d.buf = append(d.buf, amp)
-	if len(d.buf) > d.maxBuf {
-		d.buf = d.buf[len(d.buf)-d.maxBuf:]
+// SetMinAmplitude changes the threshold without losing the background history.
+func (d *Detector) SetMinAmplitude(v float64) { d.cfg.MinAmplitude = v }
+
+// Add feeds one peak level and reports whether it is an impact.
+func (d *Detector) Add(amp float64) bool {
+	hit := d.full && amp >= d.cfg.MinAmplitude &&
+		amp >= d.cfg.SpikeRatio*max(d.average(), minBackground)
+
+	d.ring[d.next] = amp
+	d.next++
+	if d.next == len(d.ring) {
+		d.next, d.full = 0, true
 	}
-	if len(d.buf) < d.cfg.AvgWindow+1 || amp < d.cfg.MinAmplitude {
-		return false
-	}
-	n := len(d.buf)
+	return hit
+}
+
+func (d *Detector) average() float64 {
 	var sum float64
-	for _, v := range d.buf[n-d.cfg.AvgWindow-1 : n-1] {
+	for _, v := range d.ring {
 		sum += v
 	}
-	bg := sum / float64(d.cfg.AvgWindow)
-	if bg < 0.001 {
-		bg = 0.001
-	}
-	return (amp / bg) >= d.cfg.SpikeRatio
+	return sum / float64(len(d.ring))
 }

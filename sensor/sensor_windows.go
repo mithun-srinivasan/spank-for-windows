@@ -1,149 +1,237 @@
-//go:build windows
-
+// Package sensor measures microphone loudness through WASAPI.
 package sensor
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"math"
-	"os"
-	"sync"
+	"runtime"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
-type Sample struct {
-	Amplitude float64
-	T         time.Time
-}
+const (
+	pollInterval   = 5 * time.Millisecond
+	bufferDuration = 100 * 10_000 // 100 ms in WASAPI's 100 ns units
 
-type Reader struct {
-	mu       sync.Mutex
-	samples  []Sample
-	stop     chan struct{}
-	interval time.Duration
-}
+	clsctxAll    = 0x17
+	eCapture     = 1
+	eConsole     = 0
+	bufferSilent = 0x2
 
-var (
-	ole32    = syscall.NewLazyDLL("ole32.dll")
-	coInit   = ole32.NewProc("CoInitializeEx")
-	coCreate = ole32.NewProc("CoCreateInstance")
-	coUninit = ole32.NewProc("CoUninitialize")
+	hrChangedMode       = 0x80010106
+	hrAccessDenied      = 0x80070005
+	hrNotFound          = 0x80070490
+	hrDeviceInvalidated = 0x88890004
+	hrDeviceInUse       = 0x8889000A
 )
 
-const ptrSz = unsafe.Sizeof(uintptr(0))
-
-func vtbl(obj uintptr, slot uintptr) uintptr {
-	return *(*uintptr)(unsafe.Pointer(*(*uintptr)(unsafe.Pointer(obj)) + slot*ptrSz))
-}
-
-func comRelease(obj uintptr) {
-	if obj != 0 {
-		syscall.Syscall(vtbl(obj, 2), 1, obj, 0, 0)
-	}
-}
-
+// Errors a user can act on. Match them with errors.Is.
 var (
-	clsidMMDE = syscall.GUID{Data1: 0xBCDE0395, Data2: 0xE52F, Data3: 0x467C, Data4: [8]byte{0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}}
-	iidMMDE   = syscall.GUID{Data1: 0xA95664D2, Data2: 0x9614, Data3: 0x4F35, Data4: [8]byte{0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}}
-	iidAC     = syscall.GUID{Data1: 0x1CB9AD4C, Data2: 0xDBFA, Data3: 0x4c32, Data4: [8]byte{0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}}
-	iidACC    = syscall.GUID{Data1: 0xC8ADBD64, Data2: 0xE71E, Data3: 0x48a0, Data4: [8]byte{0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17}}
+	ErrNoMicrophone = errors.New("no microphone found")
+	ErrAccessDenied = errors.New("Windows is blocking microphone access")
+	ErrDisconnected = errors.New("the microphone was disconnected or changed")
+	ErrInUse        = errors.New("another app has exclusive use of the microphone")
 )
 
-func NewReader(interval time.Duration) (*Reader, error) {
-	return &Reader{stop: make(chan struct{}), interval: interval}, nil
+var (
+	ole32            = syscall.NewLazyDLL("ole32.dll")
+	coInitializeEx   = ole32.NewProc("CoInitializeEx")
+	coUninitialize   = ole32.NewProc("CoUninitialize")
+	coCreateInstance = ole32.NewProc("CoCreateInstance")
+	coTaskMemFree    = ole32.NewProc("CoTaskMemFree")
+
+	clsidDeviceEnumerator = syscall.GUID{Data1: 0xBCDE0395, Data2: 0xE52F, Data3: 0x467C, Data4: [8]byte{0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}}
+	iidDeviceEnumerator   = syscall.GUID{Data1: 0xA95664D2, Data2: 0x9614, Data3: 0x4F35, Data4: [8]byte{0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6}}
+	iidAudioClient        = syscall.GUID{Data1: 0x1CB9AD4C, Data2: 0xDBFA, Data3: 0x4C32, Data4: [8]byte{0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}}
+	iidCaptureClient      = syscall.GUID{Data1: 0xC8ADBD64, Data2: 0xE71E, Data3: 0x48A0, Data4: [8]byte{0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17}}
+)
+
+// Vtable slots, counted from IUnknown.
+const (
+	slotRelease = 2
+
+	enumeratorGetDefaultEndpoint = 4
+	deviceActivate               = 3
+
+	clientInitialize   = 3
+	clientGetMixFormat = 8
+	clientStart        = 10
+	clientStop         = 11
+	clientGetService   = 14
+
+	captureGetBuffer         = 3
+	captureReleaseBuffer     = 4
+	captureGetNextPacketSize = 5
+)
+
+// comObject is any COM interface: a pointer to a table of methods.
+type comObject struct {
+	vtbl *[15]uintptr
 }
 
-func (r *Reader) Start() { go r.loop() }
+// call invokes a method. The directive keeps pointers passed as uintptr alive
+// and in place for the duration of the call.
+//
+//go:uintptrescapes
+func (o *comObject) call(slot int, args ...uintptr) uint32 {
+	hr, _, _ := syscall.SyscallN(o.vtbl[slot], append([]uintptr{uintptr(unsafe.Pointer(o))}, args...)...)
+	return uint32(hr)
+}
 
-func (r *Reader) loop() {
-	coInit.Call(0, 0)
-	defer coUninit.Call()
-	var en uintptr
-	if hr, _, _ := coCreate.Call(uintptr(unsafe.Pointer(&clsidMMDE)), 0, 0x17, uintptr(unsafe.Pointer(&iidMMDE)), uintptr(unsafe.Pointer(&en))); hr != 0 || en == 0 {
-		fmt.Fprintf(os.Stderr, "WASAPI enum failed 0x%08X\n", hr)
-		return
+func (o *comObject) release() { o.call(slotRelease) }
+
+// check turns a failed HRESULT into an error.
+func check(action string, hr uint32) error {
+	if int32(hr) >= 0 {
+		return nil
 	}
-	defer comRelease(en)
-	var dev uintptr
-	if hr, _, _ := syscall.Syscall6(vtbl(en, 4), 4, en, 1, 0, uintptr(unsafe.Pointer(&dev)), 0, 0); hr != 0 || dev == 0 {
-		fmt.Fprintf(os.Stderr, "WASAPI no device 0x%08X\n", hr)
-		return
+	switch hr {
+	case hrNotFound:
+		return ErrNoMicrophone
+	case hrAccessDenied:
+		return ErrAccessDenied
+	case hrDeviceInvalidated:
+		return ErrDisconnected
+	case hrDeviceInUse:
+		return ErrInUse
 	}
-	defer comRelease(dev)
-	var ac uintptr
-	if hr, _, _ := syscall.Syscall6(vtbl(dev, 3), 5, dev, uintptr(unsafe.Pointer(&iidAC)), 0x17, 0, uintptr(unsafe.Pointer(&ac)), 0); hr != 0 || ac == 0 {
-		return
+	return fmt.Errorf("%s failed (0x%08X)", action, hr)
+}
+
+// Microphone is the default Windows recording device.
+type Microphone struct{}
+
+// Listen calls emit with the peak level (0..1) of every captured packet. It
+// blocks until ctx is cancelled, returning nil, or until capture fails.
+func (Microphone) Listen(ctx context.Context, emit func(peak float64)) error {
+	// COM initialisation belongs to an OS thread, so stay on one.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	r, _, _ := coInitializeEx.Call(0, 0)
+	if hr := uint32(r); hr != hrChangedMode {
+		if err := check("starting COM", hr); err != nil {
+			return err
+		}
+		defer coUninitialize.Call()
 	}
-	defer comRelease(ac)
-	var fmtPtr uintptr
-	syscall.Syscall(vtbl(ac, 8), 2, ac, uintptr(unsafe.Pointer(&fmtPtr)), 0)
-	if fmtPtr == 0 {
-		return
+
+	client, f, err := openMicrophone()
+	if err != nil {
+		return err
 	}
-	if hr, _, _ := syscall.Syscall6(vtbl(ac, 3), 6, ac, 0, 0, 100*10000, 0, fmtPtr); hr != 0 {
-		ole32.NewProc("CoTaskMemFree").Call(fmtPtr)
-		return
+	defer client.release()
+
+	var capture *comObject
+	hr := client.call(clientGetService, uintptr(unsafe.Pointer(&iidCaptureClient)), uintptr(unsafe.Pointer(&capture)))
+	if err := check("opening the capture stream", hr); err != nil {
+		return err
 	}
-	ole32.NewProc("CoTaskMemFree").Call(fmtPtr)
-	var cc uintptr
-	if hr, _, _ := syscall.Syscall(vtbl(ac, 14), 3, ac, uintptr(unsafe.Pointer(&iidACC)), uintptr(unsafe.Pointer(&cc))); hr != 0 || cc == 0 {
-		return
+	defer capture.release()
+
+	if err := check("starting the microphone", client.call(clientStart)); err != nil {
+		return err
 	}
-	defer comRelease(cc)
-	syscall.Syscall(vtbl(ac, 10), 1, ac, 0, 0)
-	defer syscall.Syscall(vtbl(ac, 11), 1, ac, 0, 0)
-	ticker := time.NewTicker(r.interval)
+	defer client.call(clientStop)
+
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-r.stop:
-			return
-		case t := <-ticker.C:
-			amp := peak(cc)
-			r.mu.Lock()
-			r.samples = append(r.samples, Sample{Amplitude: amp, T: t})
-			if len(r.samples) > 8192 {
-				r.samples = r.samples[len(r.samples)-8192:]
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if err := drain(capture, f, emit); err != nil {
+				return err
 			}
-			r.mu.Unlock()
 		}
 	}
 }
 
-func peak(cc uintptr) float64 {
-	p := 0.0
+// openMicrophone returns an initialised IAudioClient and its sample format.
+func openMicrophone() (*comObject, format, error) {
+	var enumerator *comObject
+	r, _, _ := coCreateInstance.Call(
+		uintptr(unsafe.Pointer(&clsidDeviceEnumerator)), 0, clsctxAll,
+		uintptr(unsafe.Pointer(&iidDeviceEnumerator)), uintptr(unsafe.Pointer(&enumerator)))
+	if err := check("listing audio devices", uint32(r)); err != nil {
+		return nil, format{}, err
+	}
+	defer enumerator.release()
+
+	var device *comObject
+	hr := enumerator.call(enumeratorGetDefaultEndpoint, eCapture, eConsole, uintptr(unsafe.Pointer(&device)))
+	if err := check("finding the default microphone", hr); err != nil {
+		return nil, format{}, err
+	}
+	defer device.release()
+
+	var client *comObject
+	hr = device.call(deviceActivate, uintptr(unsafe.Pointer(&iidAudioClient)), clsctxAll, 0, uintptr(unsafe.Pointer(&client)))
+	if err := check("opening the microphone", hr); err != nil {
+		return nil, format{}, err
+	}
+
+	f, err := initialize(client)
+	if err != nil {
+		client.release()
+		return nil, format{}, err
+	}
+	return client, f, nil
+}
+
+func initialize(client *comObject) (format, error) {
+	var wave *byte
+	hr := client.call(clientGetMixFormat, uintptr(unsafe.Pointer(&wave)))
+	if err := check("reading the microphone format", hr); err != nil {
+		return format{}, err
+	}
+	defer coTaskMemFree.Call(uintptr(unsafe.Pointer(wave)))
+
+	// WAVEFORMATEX is 18 bytes; its last field says how many more follow.
+	const headerSize = 18
+	extra := *(*uint16)(unsafe.Add(unsafe.Pointer(wave), 16))
+	f, err := parseFormat(unsafe.Slice(wave, headerSize+int(extra)))
+	if err != nil {
+		return format{}, err
+	}
+
+	hr = client.call(clientInitialize, 0, 0, bufferDuration, 0, uintptr(unsafe.Pointer(wave)), 0)
+	return f, check("configuring the microphone", hr)
+}
+
+// drain emits one peak for each packet waiting in the capture buffer.
+func drain(capture *comObject, f format, emit func(float64)) error {
 	for {
-		var nf uint32
-		if hr, _, _ := syscall.Syscall(vtbl(cc, 5), 2, cc, uintptr(unsafe.Pointer(&nf)), 0); hr != 0 || nf == 0 {
-			break
+		var pending uint32
+		hr := capture.call(captureGetNextPacketSize, uintptr(unsafe.Pointer(&pending)))
+		if err := check("reading the microphone", hr); err != nil {
+			return err
 		}
-		var dp uintptr
+		if pending == 0 {
+			return nil
+		}
+
+		var data *byte
 		var frames, flags uint32
-		var d1, d2 uint64
-		if hr, _, _ := syscall.Syscall6(vtbl(cc, 3), 6, cc, uintptr(unsafe.Pointer(&dp)), uintptr(unsafe.Pointer(&frames)), uintptr(unsafe.Pointer(&flags)), uintptr(unsafe.Pointer(&d1)), uintptr(unsafe.Pointer(&d2))); hr != 0 || dp == 0 || frames == 0 {
-			break
+		hr = capture.call(captureGetBuffer, uintptr(unsafe.Pointer(&data)),
+			uintptr(unsafe.Pointer(&frames)), uintptr(unsafe.Pointer(&flags)), 0, 0)
+		if err := check("reading the microphone", hr); err != nil {
+			return err
 		}
-		if flags&2 == 0 {
-			buf := unsafe.Slice((*float32)(unsafe.Pointer(dp)), int(frames)*2)
-			for _, s := range buf {
-				if v := math.Abs(float64(s)); v > p {
-					p = v
-				}
-			}
+		if frames == 0 {
+			return nil
 		}
-		syscall.Syscall(vtbl(cc, 4), 2, cc, uintptr(frames), 0)
+
+		var p float64
+		if flags&bufferSilent == 0 && data != nil {
+			p = f.peak(unsafe.Slice(data, int(frames)*f.blockAlign))
+		}
+		if err := check("reading the microphone", capture.call(captureReleaseBuffer, uintptr(frames))); err != nil {
+			return err
+		}
+		emit(p)
 	}
-	return p
 }
-
-func (r *Reader) Drain() []Sample {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([]Sample, len(r.samples))
-	copy(out, r.samples)
-	r.samples = r.samples[:0]
-	return out
-}
-
-func (r *Reader) Close() { close(r.stop) }

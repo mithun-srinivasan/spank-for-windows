@@ -1,0 +1,5 @@
+# Builds belong on the Releases page, not in git
+*.exe
+/dist/
+*.test
+*.out
