@@ -4,8 +4,8 @@ Website = "https://github.com/mithun-srinivasan/spank-for-windows"
 Icon = "icon.ico"
 Name = "Spank"
 ID = "io.github.mithun-srinivasan.spank"
-Version = "1.1.0"
-Build = 2
+Version = "1.2.0"
+Build = 3
 
 [Migrations]
 fyneDo = true

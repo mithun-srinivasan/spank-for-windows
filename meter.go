@@ -11,7 +11,7 @@ import (
 
 const (
 	meterBars  = 40
-	meterDecay = 0.8 // how much of the level survives each update
+	meterDecay = 0.7 // how much of the level survives each update
 )
 
 // meter shows the microphone level against the slap threshold, so sensitivity
@@ -40,10 +40,14 @@ func newMeter(threshold float64) *meter {
 // sounds, where the threshold sits, more room.
 func position(level float64) float64 { return math.Sqrt(min(max(level, 0), 1)) }
 
-// setLevel jumps up to a louder level and falls back gradually.
+// setLevel jumps up to a louder level and falls back gradually. Every redraw
+// repaints the window, so the one-bar flicker of a quiet room is skipped.
 func (m *meter) setLevel(v float64) {
 	m.level = max(v, m.level*meterDecay)
 	lit := int(math.Round(position(m.level) * meterBars))
+	if d := lit - m.lit; lit != 0 && d >= -1 && d <= 1 && m.level < m.threshold/2 {
+		return
+	}
 	for i := min(lit, m.lit); i < max(lit, m.lit); i++ {
 		m.bars[i].FillColor = coal
 		if i < lit {
@@ -66,7 +70,7 @@ func (m *meter) setThreshold(v float64) {
 
 // Layout and MinSize make meter its own fyne.Layout.
 func (m *meter) Layout(_ []fyne.CanvasObject, size fyne.Size) {
-	const gap, overhang, markerWidth = 2, 5, 3
+	const gap, overhang, markerWidth = 2, 6, 4
 	step := (size.Width + gap) / meterBars
 	for i, b := range m.bars {
 		b.Move(fyne.NewPos(float32(i)*step, overhang))
@@ -76,7 +80,7 @@ func (m *meter) Layout(_ []fyne.CanvasObject, size fyne.Size) {
 	m.marker.Resize(fyne.NewSize(markerWidth, size.Height))
 }
 
-func (m *meter) MinSize([]fyne.CanvasObject) fyne.Size { return fyne.NewSize(280, 44) }
+func (m *meter) MinSize([]fyne.CanvasObject) fyne.Size { return fyne.NewSize(280, 64) }
 
 func blend(a, b color.NRGBA, t float64) color.NRGBA {
 	mix := func(x, y uint8) uint8 { return uint8(math.Round(float64(x) + (float64(y)-float64(x))*t)) }

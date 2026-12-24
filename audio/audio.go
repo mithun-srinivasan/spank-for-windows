@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gopxl/beep/v2"
+	"github.com/gopxl/beep/v2/effects"
 	"github.com/gopxl/beep/v2/mp3"
 	"github.com/gopxl/beep/v2/speaker"
 )
@@ -73,8 +74,9 @@ type Player struct {
 	quietAt time.Time
 }
 
-// Play starts a clip and returns without waiting for it to finish.
-func (p *Player) Play(m Mode, recent int) error {
+// Play starts a clip at a volume of 0..1 and returns without waiting for it to
+// finish.
+func (p *Player) Play(m Mode, recent int, volume float64) error {
 	name, err := clip(m, recent)
 	if err != nil {
 		return err
@@ -97,10 +99,18 @@ func (p *Player) Play(m Mode, recent int) error {
 	p.active++
 	p.mu.Unlock()
 	speaker.Play(beep.Seq(
-		beep.Resample(4, f.SampleRate, sampleRate, stream),
+		&effects.Gain{Streamer: beep.Resample(4, f.SampleRate, sampleRate, stream), Gain: gain(volume)},
 		beep.Callback(p.finished),
 	))
 	return nil
+}
+
+// gain converts a volume of 0..1 to the amount effects.Gain adds to a signal's
+// own level: -1 is silence and 0 is unchanged. Squaring the volume makes equal
+// steps sound roughly equal.
+func gain(volume float64) float64 {
+	v := min(max(volume, 0), 1)
+	return v*v - 1
 }
 
 func (p *Player) finished() {

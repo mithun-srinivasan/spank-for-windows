@@ -41,11 +41,19 @@ func TestSexyEscalatesAndStopsAtTheLastClip(t *testing.T) {
 	}
 }
 
+func TestGain(t *testing.T) {
+	for volume, want := range map[float64]float64{-1: -1, 0: -1, 0.5: -0.75, 1: 0, 2: 0} {
+		if got := gain(volume); got != want {
+			t.Errorf("gain(%v) = %v, want %v", volume, got, want)
+		}
+	}
+}
+
 func TestUnknownMode(t *testing.T) {
 	if Mode("nope").Valid() {
 		t.Error("unknown mode reported as valid")
 	}
-	if err := new(Player).Play("nope", 1); err == nil {
+	if err := new(Player).Play("nope", 1, 1); err == nil {
 		t.Error("playing an unknown mode should fail")
 	}
 }

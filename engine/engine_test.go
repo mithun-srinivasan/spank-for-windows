@@ -13,6 +13,7 @@ import (
 type played struct {
 	mode   audio.Mode
 	recent int
+	volume float64
 }
 
 type fakePlayer struct {
@@ -22,8 +23,8 @@ type fakePlayer struct {
 }
 
 func (p *fakePlayer) Playing() bool { return p.playing }
-func (p *fakePlayer) Play(m audio.Mode, recent int) error {
-	p.plays <- played{m, recent}
+func (p *fakePlayer) Play(m audio.Mode, recent int, volume float64) error {
+	p.plays <- played{m, recent, volume}
 	return p.err
 }
 
@@ -61,7 +62,7 @@ func newRig(ev Events) *rig {
 		ev.Slap = func(total int, _ time.Time) { r.slaps = total }
 	}
 	r.Engine = New(nil, r.player, Settings{
-		Mode: audio.Sexy, MinAmplitude: 0.1, Cooldown: 750 * time.Millisecond, IgnoreOwnSound: true,
+		Mode: audio.Sexy, MinAmplitude: 0.1, Cooldown: 750 * time.Millisecond, Volume: 0.5, IgnoreOwnSound: true,
 	}, ev)
 	r.now = func() time.Time { return r.clock }
 	return r
@@ -119,8 +120,32 @@ func TestStreakExpiresAndResetsOnModeChange(t *testing.T) {
 		}
 	}
 	r.Update(func(s *Settings) { s.Mode = audio.Halo })
-	if got := next(time.Second); got != (played{audio.Halo, 1}) {
+	if got := next(time.Second); got != (played{audio.Halo, 1, 0.5}) {
 		t.Errorf("after mode change got %+v", got)
+	}
+}
+
+func TestPreviewDoesNotCount(t *testing.T) {
+	r := newRig(Events{})
+	r.Preview()
+	if got := receive(t, r.player.plays); got != (played{audio.Sexy, 1, 0.5}) {
+		t.Errorf("preview played %+v", got)
+	}
+	r.slap()
+	if r.slaps != 1 {
+		t.Errorf("slaps = %d after a preview and a slap, want 1", r.slaps)
+	}
+}
+
+func TestReset(t *testing.T) {
+	r := newRig(Events{})
+	r.slap()
+	receive(t, r.player.plays)
+	r.Reset()
+	r.clock = r.clock.Add(time.Second)
+	r.slap()
+	if got := receive(t, r.player.plays); r.slaps != 1 || got.recent != 1 {
+		t.Errorf("after reset: slaps = %d, recent = %d; want 1, 1", r.slaps, got.recent)
 	}
 }
 

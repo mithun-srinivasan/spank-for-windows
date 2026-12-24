@@ -20,7 +20,7 @@ type Source interface {
 
 // Player plays a clip without blocking until it ends.
 type Player interface {
-	Play(m audio.Mode, recent int) error
+	Play(m audio.Mode, recent int, volume float64) error
 	Playing() bool
 }
 
@@ -29,6 +29,7 @@ type Settings struct {
 	Mode         audio.Mode
 	MinAmplitude float64
 	Cooldown     time.Duration
+	Volume       float64 // 0..1
 	// IgnoreOwnSound skips detection while a clip is audible, so the
 	// microphone cannot trigger on the app's own output.
 	IgnoreOwnSound bool
@@ -171,9 +172,25 @@ func (e *Engine) handle(det *detector.Detector, peak float64) {
 	if e.events.Slap != nil {
 		e.events.Slap(total, now)
 	}
-	// Opening the speakers can be slow; don't hold up capture for it.
+	e.play(s, recent)
+}
+
+// Preview plays a clip with the current settings, without counting a slap.
+func (e *Engine) Preview() { e.play(e.Settings(), 1) }
+
+// Reset clears the slap count and the escalation.
+func (e *Engine) Reset() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.total = 0
+	e.recent = nil
+}
+
+// play doesn't wait, because opening the speakers can be slow and would hold
+// up capture or the window.
+func (e *Engine) play(s Settings, recent int) {
 	go func() {
-		if err := e.player.Play(s.Mode, recent); err != nil && e.events.PlayError != nil {
+		if err := e.player.Play(s.Mode, recent, s.Volume); err != nil && e.events.PlayError != nil {
 			e.events.PlayError(err)
 		}
 	}()

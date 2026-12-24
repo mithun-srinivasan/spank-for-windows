@@ -3,7 +3,7 @@ setlocal
 title Spank installer
 cd /d "%~dp0"
 
-set "VERSION=1.1.0"
+set "VERSION=1.2.0"
 set "BUILD_ONLY="
 if "%~1"=="" goto :check
 if /I "%~1"=="--build-only" set "BUILD_ONLY=1" & goto :check

@@ -31,16 +31,23 @@ type options struct {
 	given map[string]bool
 }
 
+// Each step of sensitivity lowers the threshold by a quarter, because loudness
+// is heard in ratios. The scale runs from 0.16 down to about 0.012.
+const (
+	hardestAmplitude = 0.16
+	sensitivityStep  = 0.75
+)
+
 // minAmplitude converts a 1-10 sensitivity to the quietest peak that counts.
 func minAmplitude(sensitivity int) float64 {
 	s := min(max(sensitivity, minSensitivity), maxSensitivity)
-	return 0.16 - float64(s-1)*0.014
+	return hardestAmplitude * math.Pow(sensitivityStep, float64(s-1))
 }
 
 // nearestSensitivity is the inverse of minAmplitude, for showing an arbitrary
 // threshold on the slider.
 func nearestSensitivity(amp float64) int {
-	s := int(math.Round((0.16-amp)/0.014)) + 1
+	s := int(math.Round(math.Log(amp/hardestAmplitude)/math.Log(sensitivityStep))) + 1
 	return min(max(s, minSensitivity), maxSensitivity)
 }
 
@@ -52,6 +59,7 @@ func parseArgs(args []string, out io.Writer) (options, error) {
 	sensitivity := fs.Int("sensitivity", defaultSensitivity, "how light a slap counts, 1 to 10")
 	minAmp := fs.Float64("min-amp", 0, "exact loudness threshold, above 0 and up to 1; overrides -sensitivity")
 	cooldown := fs.Int("cooldown-ms", int(defaultCooldown/time.Millisecond), "minimum gap between slaps in milliseconds")
+	volume := fs.Int("volume", 100, "clip volume, 0 to 100")
 	ignoreOwn := fs.Bool("ignore-own-sound", true, "ignore slaps while a clip is playing, so the app can't trigger itself")
 	autoStart := fs.Bool("autostart", false, "start listening as soon as the window opens")
 	headless := fs.Bool("headless", false, "run without a window and print slaps")
@@ -80,6 +88,8 @@ func parseArgs(args []string, out io.Writer) (options, error) {
 		return options{}, fmt.Errorf("-sensitivity must be from %d to %d", minSensitivity, maxSensitivity)
 	case given["min-amp"] && !(*minAmp > 0 && *minAmp <= 1): // also rejects NaN
 		return options{}, fmt.Errorf("-min-amp must be above 0 and at most 1")
+	case *volume < 0 || *volume > 100:
+		return options{}, fmt.Errorf("-volume must be from 0 to 100")
 	case *cooldown <= 0:
 		return options{}, fmt.Errorf("-cooldown-ms must be greater than 0")
 	case *runFor < 0:
@@ -95,6 +105,7 @@ func parseArgs(args []string, out io.Writer) (options, error) {
 			Mode:           audio.Mode(*mode),
 			MinAmplitude:   threshold,
 			Cooldown:       time.Duration(*cooldown) * time.Millisecond,
+			Volume:         float64(*volume) / 100,
 			IgnoreOwnSound: *ignoreOwn,
 		},
 		autoStart:   *autoStart,
